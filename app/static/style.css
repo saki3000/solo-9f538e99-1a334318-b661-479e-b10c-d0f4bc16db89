@@ -131,6 +131,27 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .row-split { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
 .budget-line { font-size: 12px; color: var(--muted); margin-top: 3px; }
 
+.steps { display: flex; gap: 8px; flex-wrap: wrap; margin: 14px 0 4px; }
+.step {
+  flex: 1;
+  min-width: 150px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--panel-2);
+}
+.step .no { font-weight: 600; margin-bottom: 2px; }
+.step.done { border-color: #235c2e; color: var(--ok); }
+.step.current { border-color: var(--info); color: var(--info); }
+.step.error { border-color: var(--danger); color: var(--danger); }
+
+.quota-form { display: flex; gap: 14px; flex-wrap: wrap; align-items: flex-end; margin-bottom: 10px; }
+.quota-form label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--muted); }
+.quota-form select { min-width: 320px; }
+.quota-form input[type="number"] { width: 140px; }
+
 .timeline { font-size: 13px; }
 .timeline .item { padding: 6px 0; border-bottom: 1px dashed var(--line); color: var(--muted); }
 .timeline .item:last-child { border-bottom: none; }

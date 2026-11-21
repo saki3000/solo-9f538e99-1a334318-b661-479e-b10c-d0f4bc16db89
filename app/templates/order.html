@@ -1,0 +1,104 @@
+{% extends "base.html" %}
+{% block content %}
+{% if error %}
+  <div class="alert error"><strong>操作失败：</strong>{{ error }}</div>
+{% endif %}
+
+<section class="panel">
+  <div class="row-split">
+    <h2>划转单 <span class="mono">{{ order.order_id }}</span></h2>
+    <span class="badge {{ 'ok' if order.phase.value == 'complete' else ('danger' if order.error else 'info') }}">{{ order.phase.label }}</span>
+  </div>
+  <p class="small muted">
+    {{ direction_text }} · 拨出 {{ order.amount }} 个名额 ·
+    目标：转出端 {{ order.source_target }}，转入端 {{ order.dest_target }}<br>
+    创建 {{ order.created_at }} · 更新 {{ order.updated_at }}
+    {% if order.completed_at %}· 完成 {{ order.completed_at }}{% endif %}
+  </p>
+
+  <div class="steps">
+    {% for step in steps %}
+      {% set idx = loop.index0 %}
+      {% set done = idx < order.step_index or (order.phase.value == 'complete' and idx == order.step_index) %}
+      <div class="step {{ 'done' if done else ('error' if idx == order.step_index and order.error else ('current' if idx == order.step_index else '')) }}">
+        <div class="no">{{ loop.index }}. {{ step.label }}</div>
+        <div class="small">
+          {% if done %}已完成
+          {% elif idx == order.step_index %}
+            {% if order.error %}出错，可续办{% else %}进行中{% endif %}
+          {% else %}未到{% endif %}
+        </div>
+      </div>
+    {% endfor %}
+  </div>
+
+  {% if order.error %}
+    <div class="alert error">
+      <strong>「{{ order.error_step }}」一步写入报错或丢应答：</strong>{{ order.error }}<br>
+      配额现状会重新读取，已生效的写入不会重复执行；点击“按原单续办”从这一步继续。
+    </div>
+  {% elif order.phase.value == 'complete' %}
+    <div class="alert ok"><strong>划转完成。</strong>两边的生效上限都已达到目标。</div>
+  {% elif order.phase.value == 'await_source' %}
+    <div class="alert info">等待转出端的生效上限降到 {{ order.source_target }}。控制面推进生效后，点击“推进”。</div>
+  {% elif order.phase.value == 'await_dest' %}
+    <div class="alert info">等待转入端的生效上限升到 {{ order.dest_target }}。控制面推进生效后，点击“推进”。</div>
+  {% endif %}
+
+  <div class="actions">
+    {% if order.phase.value != 'complete' %}
+      <form method="post" action="/orders/{{ order.order_id }}/advance">
+        <button class="primary" type="submit" {% if order.busy %}disabled{% endif %}>
+          {% if order.error %}按原单续办{% else %}推进{% endif %}
+        </button>
+      </form>
+    {% endif %}
+    <a class="button ghost" href="/">返回划转台</a>
+  </div>
+</section>
+
+<section class="panel">
+  <h3>两边的设定上限与生效上限</h3>
+  {% if snap_error %}
+    <div class="alert warn" style="margin-bottom:0">暂时读不到配额现状：{{ snap_error }}。上面显示的是已保存的单据状态。</div>
+  {% else %}
+    <table>
+      <thead>
+        <tr><th>一侧</th><th>角色</th><th>设定上限</th><th>生效上限</th><th>已用</th><th>目标</th><th>生效是否达标</th></tr>
+      </thead>
+      <tbody>
+        {% for row in quota_rows %}
+          <tr>
+            <td class="mono small">{{ row.side.display }}</td>
+            <td><span class="badge {{ 'warn' if row.role == '转出端' else 'info' }}">{{ row.role }}</span></td>
+            <td>{{ row.quota.spec_pods if row.quota.spec_pods is not none else '—' }}</td>
+            <td>{{ row.quota.status_pods if row.quota.status_pods is not none else '—' }}</td>
+            <td>{{ row.quota.used_pods }}</td>
+            <td>{{ row.target }}</td>
+            <td>
+              {% if row.reached %}<span class="badge ok">已达目标</span>
+              {% else %}<span class="badge neutral">未到目标</span>{% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <p class="small muted" style="margin-bottom:0">
+      生效上限由控制面根据设定上限调整；新建 Pod 按生效上限放行，降额不会删除已有 Pod。
+    </p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h3>办理记录</h3>
+  {% if order.log %}
+    <div class="timeline">
+      {% for entry in order.log|reverse %}
+        <div class="item">{{ entry }}</div>
+      {% endfor %}
+    </div>
+  {% else %}
+    <p class="muted">暂无记录。</p>
+  {% endif %}
+</section>
+{% endblock %}

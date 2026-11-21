@@ -9,8 +9,14 @@ import time
 import pytest
 import uvicorn
 
-from app.drain import DrainManager
 from app.kube import KubeClient
+from app.models import QuotaSide
+from app.transfer import TransferManager
+
+SIDES = {
+    "a": QuotaSide(key="a", label="A 端", namespace="batch-a", name="pods-quota"),
+    "b": QuotaSide(key="b", label="B 端", namespace="batch-b", name="pods-quota"),
+}
 
 
 def _free_port() -> int:
@@ -50,7 +56,7 @@ def kube(simulator_url):
 
 @pytest.fixture()
 def manager(kube):
-    return DrainManager(kube)
+    return TransferManager(kube, SIDES)
 
 
 @pytest.fixture()
@@ -60,3 +66,9 @@ def sim(simulator_url):
     import httpx
 
     return httpx.Client(base_url=simulator_url, timeout=10.0)
+
+
+def reconcile(sim, namespace: str, name: str = "pods-quota"):
+    response = sim.post(f"/api/sim/quotas/{namespace}/{name}/reconcile")
+    assert response.status_code == 200
+    return response

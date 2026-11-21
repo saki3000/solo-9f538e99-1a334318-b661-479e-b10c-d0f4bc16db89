@@ -1,22 +1,25 @@
-"""A small, stateful Kubernetes API look-alike for rehearsing node drains.
+"""A small, stateful Kubernetes API look-alike for rehearsing quota transfers.
 
 It is not a Kubernetes distribution.  It implements only the handful of
-endpoints the drain UI uses, but it implements their *semantics* faithfully
-where the exercise depends on them:
+endpoints the transfer console uses, but it implements their *semantics*
+faithfully where the exercise depends on them:
 
-* ``PATCH /api/v1/nodes/{name}`` for cordoning (merge patch).
-* ``GET /api/v1/pods?fieldSelector=spec.nodeName=...`` for listing.
-* ``POST /api/v1/namespaces/{ns}/pods/{name}/eviction`` implementing the
-  ``policy/v1`` Eviction subresource, including the UID precondition.
-* ``GET /apis/policy/v1/poddisruptionbudgets`` with live budget accounting.
+* ``GET`` / ``PATCH /api/v1/namespaces/{ns}/resourcequotas/{name}`` — the
+  console reads the quota and sets ``spec.hard.pods`` (设定上限) with a
+  merge patch.
+* The control-plane half of a ResourceQuota: ``status.hard.pods`` (生效上限)
+  does **not** move when spec is written.  It advances only when the
+  rehearsal console reconciles that quota — each quota separately, on
+  demand.
+* ``POST /api/v1/namespaces/{ns}/pods`` — pod creation is admitted against
+  the *effective* limit (``status.hard.pods``), exactly like the real
+  admission plugin.  Lowering a quota never deletes existing pods, so usage
+  may exceed the limit.
+* A one-shot lost response: the next quota PATCH saves the new value but
+  answers with a 500, so the caller cannot tell whether the write landed.
 
-Eviction decisions are made under one lock against freshly computed budget
-status, so two nodes drained concurrently cannot jointly exceed a shared
-PodDisruptionBudget.
-
-The ``/api/sim`` endpoints and the page at ``/`` let an operator change a
-budget, replace a pod under the same name (new UID), make a replacement ready,
-or let an evicted pod finish terminating.
+The ``/api/sim`` endpoints and the page at ``/`` let an operator reconcile a
+quota, arm the lost response, create or delete pods, and reset the scene.
 """
 
 from __future__ import annotations
@@ -35,7 +38,11 @@ from fastapi.templating import Jinja2Templates
 BASE_DIR = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
-NODE_NAMES = ["node-a", "node-b", "node-c"]
+SEED_QUOTAS = {
+    ("batch-a", "pods-quota"): (20, 20),
+    ("batch-b", "pods-quota"): (10, 10),
+}
+SEED_PODS = {"batch-a": 6, "batch-b": 3}
 
 
 def _now_iso() -> str:
@@ -47,260 +54,112 @@ def _new_uid() -> str:
 
 
 @dataclass
-class SimPod:
-    name: str
+class SimQuota:
     namespace: str
-    node: str
+    name: str
+    spec_pods: int  # 设定上限 spec.hard.pods
+    status_pods: int  # 生效上限 status.hard.pods
     uid: str = field(default_factory=_new_uid)
-    labels: dict[str, str] = field(default_factory=dict)
-    owner_kind: str | None = None
-    static: bool = False
-    ready: bool = True
-    phase: str = "Running"
-    terminating: bool = False
-    deletion_timestamp: str | None = None
     resource_version: int = 1
 
     @property
     def key(self) -> tuple[str, str]:
         return (self.namespace, self.name)
 
-    @property
-    def healthy(self) -> bool:
-        return self.phase == "Running" and self.ready and not self.terminating
-
 
 @dataclass
-class SimPDB:
-    name: str
+class SimPod:
     namespace: str
-    selector: dict[str, str]
-    min_available: int | None = None
-    max_unavailable: int | None = None
-    generation: int = 1
-    resource_version: int = 1
-
-    def budget(self, pods: list[SimPod]) -> dict[str, int]:
-        matching = [
-            pod
-            for pod in pods
-            if pod.namespace == self.namespace
-            and all(pod.labels.get(k) == v for k, v in self.selector.items())
-        ]
-        expected = len(matching)
-        healthy = sum(1 for pod in matching if pod.healthy)
-        if self.min_available is not None:
-            desired = self.min_available
-        else:
-            desired = max(0, expected - (self.max_unavailable or 0))
-        return {
-            "disruptionsAllowed": max(0, healthy - desired),
-            "currentHealthy": healthy,
-            "desiredHealthy": desired,
-            "expectedPods": expected,
-        }
-
-
-@dataclass
-class SimNode:
     name: str
-    unschedulable: bool = False
-    ready: bool = True
     uid: str = field(default_factory=_new_uid)
+    phase: str = "Running"
     resource_version: int = 1
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.namespace, self.name)
 
 
 class ClusterState:
     def __init__(self) -> None:
         self.lock = threading.RLock()
-        self.nodes: dict[str, SimNode] = {}
+        self.quotas: dict[tuple[str, str], SimQuota] = {}
         self.pods: dict[tuple[str, str], SimPod] = {}
-        self.pdbs: dict[tuple[str, str], SimPDB] = {}
+        self.drop_next_quota_write = False
         self.events: list[dict[str, Any]] = []
         self.reset()
 
     # -- seed --------------------------------------------------------------
     def reset(self) -> None:
         with self.lock:
-            self.nodes = {name: SimNode(name=name) for name in NODE_NAMES}
+            self.quotas = {
+                (ns, name): SimQuota(
+                    namespace=ns, name=name, spec_pods=spec, status_pods=status
+                )
+                for (ns, name), (spec, status) in SEED_QUOTAS.items()
+            }
             self.pods = {}
-            self.pdbs = {}
+            for namespace, count in SEED_PODS.items():
+                for index in range(count):
+                    pod = SimPod(namespace=namespace, name=f"worker-{index}")
+                    self.pods[pod.key] = pod
+            self.drop_next_quota_write = False
             self.events = []
-
-            def add(
-                namespace: str,
-                name: str,
-                node: str,
-                labels: dict[str, str],
-                owner_kind: str | None = None,
-                static: bool = False,
-            ) -> None:
-                pod = SimPod(
-                    namespace=namespace,
-                    name=name,
-                    node=node,
-                    labels=labels,
-                    owner_kind=owner_kind,
-                    static=static,
-                )
-                self.pods[pod.key] = pod
-
-            # A ReplicaSet-like workload spread over all three nodes.
-            for index, node in enumerate(["node-a", "node-a", "node-b", "node-b", "node-c"]):
-                add("shop", f"web-{index}", node, {"app": "web"}, owner_kind="ReplicaSet")
-            # A two-replica cache, one pod on each of the two target nodes.
-            add("shop", "cache-0", "node-a", {"app": "cache"}, owner_kind="StatefulSet")
-            add("shop", "cache-1", "node-b", {"app": "cache"}, owner_kind="StatefulSet")
-            # DaemonSets mirror nodes and must never be evicted.
-            for suffix, node in zip("abc", ["node-a", "node-b", "node-c"]):
-                add(
-                    "kube-system",
-                    f"log-agent-{suffix}",
-                    node,
-                    {"app": "log-agent"},
-                    owner_kind="DaemonSet",
-                )
-            # A static pod owned by the kubelet.
-            add("kube-system", "kube-vip-a", "node-a", {"app": "kube-vip"}, static=True)
-
-            self.pdbs[("shop", "web-pdb")] = SimPDB(
-                name="web-pdb", namespace="shop", selector={"app": "web"}, min_available=3
-            )
-            self.pdbs[("shop", "cache-pdb")] = SimPDB(
-                name="cache-pdb", namespace="shop", selector={"app": "cache"}, min_available=1
-            )
             self._event("reset", "演练环境已恢复到初始状态")
 
     def _event(self, kind: str, message: str, **extra: Any) -> None:
-        self.events.insert(
-            0,
-            {"at": _now_iso(), "kind": kind, "message": message, **extra},
-        )
+        self.events.insert(0, {"at": _now_iso(), "kind": kind, "message": message, **extra})
         del self.events[200:]
 
     # -- serialisation -----------------------------------------------------
-    def node_json(self, node: SimNode) -> dict[str, Any]:
+    def used_pods(self, namespace: str) -> int:
+        return sum(1 for pod in self.pods.values() if pod.namespace == namespace)
+
+    def quota_json(self, quota: SimQuota) -> dict[str, Any]:
         return {
             "apiVersion": "v1",
-            "kind": "Node",
+            "kind": "ResourceQuota",
             "metadata": {
-                "name": node.name,
-                "uid": node.uid,
-                "resourceVersion": str(node.resource_version),
+                "name": quota.name,
+                "namespace": quota.namespace,
+                "uid": quota.uid,
+                "resourceVersion": str(quota.resource_version),
                 "creationTimestamp": "2026-01-01T00:00:00Z",
-                "labels": {"kubernetes.io/hostname": node.name},
             },
-            "spec": {"unschedulable": node.unschedulable},
+            "spec": {"hard": {"pods": str(quota.spec_pods)}},
             "status": {
-                "conditions": [
-                    {
-                        "type": "Ready",
-                        "status": "True" if node.ready else "False",
-                        "reason": "KubeletReady" if node.ready else "KubeletNotReady",
-                    }
-                ],
-                "capacity": {"cpu": "8", "memory": "32Gi", "pods": "110"},
+                "hard": {"pods": str(quota.status_pods)},
+                "used": {"pods": str(self.used_pods(quota.namespace))},
             },
         }
 
     def pod_json(self, pod: SimPod) -> dict[str, Any]:
-        metadata: dict[str, Any] = {
-            "name": pod.name,
-            "namespace": pod.namespace,
-            "uid": pod.uid,
-            "resourceVersion": str(pod.resource_version),
-            "creationTimestamp": "2026-01-01T00:00:00Z",
-            "labels": dict(pod.labels),
-        }
-        if pod.terminating and pod.deletion_timestamp:
-            metadata["deletionTimestamp"] = pod.deletion_timestamp
-            metadata["deletionGracePeriodSeconds"] = 30
-        if pod.owner_kind:
-            metadata["ownerReferences"] = [
-                {
-                    "apiVersion": "apps/v1",
-                    "kind": pod.owner_kind,
-                    "name": f"{pod.name.rsplit('-', 1)[0]}-owner",
-                    "uid": _new_uid(),
-                    "controller": True,
-                }
-            ]
-        if pod.static:
-            metadata["annotations"] = {
-                "kubernetes.io/config.mirror": _new_uid(),
-                "kubernetes.io/config.source": "file",
-            }
         return {
             "apiVersion": "v1",
             "kind": "Pod",
-            "metadata": metadata,
-            "spec": {
-                "nodeName": pod.node,
-                "containers": [{"name": "app", "image": "registry.local/app:1.0"}],
-            },
-            "status": {
-                "phase": pod.phase,
-                "conditions": [
-                    {
-                        "type": "Ready",
-                        "status": "True" if pod.healthy else "False",
-                    }
-                ],
-                "containerStatuses": [
-                    {
-                        "name": "app",
-                        "ready": pod.healthy,
-                        "restartCount": 0,
-                        "image": "registry.local/app:1.0",
-                        "imageID": "registry.local/app@sha256:"
-                        + ("0" * 64),
-                        "containerID": f"containerd://{pod.uid[:16]}",
-                        "started": True if pod.healthy else False,
-                        "state": {"running": {}} if pod.healthy else {"waiting": {"reason": "ContainerCreating"}},
-                    }
-                ],
-            },
-        }
-
-    def pdb_json(self, pdb: SimPDB) -> dict[str, Any]:
-        status = pdb.budget(list(self.pods.values()))
-        spec: dict[str, Any] = {"selector": {"matchLabels": dict(pdb.selector)}}
-        if pdb.min_available is not None:
-            spec["minAvailable"] = pdb.min_available
-        else:
-            spec["maxUnavailable"] = pdb.max_unavailable or 0
-        return {
-            "apiVersion": "policy/v1",
-            "kind": "PodDisruptionBudget",
             "metadata": {
-                "name": pdb.name,
-                "namespace": pdb.namespace,
-                "uid": f"pdb-{pdb.namespace}-{pdb.name}",
-                "generation": pdb.generation,
-                "resourceVersion": str(pdb.resource_version),
+                "name": pod.name,
+                "namespace": pod.namespace,
+                "uid": pod.uid,
+                "resourceVersion": str(pod.resource_version),
                 "creationTimestamp": "2026-01-01T00:00:00Z",
             },
-            "spec": spec,
-            "status": {
-                "observedGeneration": pdb.generation,
-                **status,
-                "disruptionsAllowed": status["disruptionsAllowed"],
-            },
+            "spec": {"containers": [{"name": "app", "image": "registry.local/app:1.0"}]},
+            "status": {"phase": pod.phase},
         }
 
 
 STATE = ClusterState()
-app = FastAPI(title="drain rehearsal simulator", docs_url=None, redoc_url=None)
+app = FastAPI(title="quota transfer rehearsal simulator", docs_url=None, redoc_url=None)
 
 
 # -- helpers ---------------------------------------------------------------
 def status_response(code: int, reason: str, message: str) -> JSONResponse:
-    kind = "Status"
     return JSONResponse(
         status_code=code,
         content={
             "apiVersion": "v1",
-            "kind": kind,
+            "kind": "Status",
             "status": "Failure" if code >= 400 else "Success",
             "message": message,
             "reason": reason,
@@ -310,223 +169,145 @@ def status_response(code: int, reason: str, message: str) -> JSONResponse:
     )
 
 
-def _find_pod(namespace: str, name: str) -> SimPod | None:
-    return STATE.pods.get((namespace, name))
-
-
-def _field_selector_matches(pod: SimPod, selector: str) -> bool:
-    if not selector:
-        return True
-    for term in selector.split(","):
-        if "=" not in term:
-            continue
-        key, _, value = term.partition("=")
-        key = key.strip()
-        value = value.lstrip("=")
-        if key == "spec.nodeName" and pod.node != value:
-            return False
-        if key == "metadata.namespace" and pod.namespace != value:
-            return False
-        if key == "metadata.name" and pod.name != value:
-            return False
-        if key == "status.phase" and pod.phase != value:
-            return False
-    return True
-
-
-def _eviction_precondition_uid(body: dict[str, Any]) -> str | None:
-    options = body.get("deleteOptions") or {}
-    preconditions = options.get("preconditions") or {}
-    return preconditions.get("uid")
-
-
-# -- Kubernetes API surface ------------------------------------------------
-@app.get("/api/v1/nodes")
-def list_nodes() -> dict[str, Any]:
+# -- Kubernetes API surface: ResourceQuota -------------------------------------
+@app.get("/api/v1/namespaces/{namespace}/resourcequotas")
+def list_quotas(namespace: str) -> dict[str, Any]:
     with STATE.lock:
-        items = [STATE.node_json(node) for node in STATE.nodes.values()]
+        items = [
+            STATE.quota_json(quota)
+            for quota in STATE.quotas.values()
+            if quota.namespace == namespace
+        ]
     return {
         "apiVersion": "v1",
-        "kind": "NodeList",
+        "kind": "ResourceQuotaList",
         "metadata": {"resourceVersion": "1"},
         "items": items,
     }
 
 
-@app.get("/api/v1/nodes/{name}")
-def read_node(name: str) -> Response:
+@app.get("/api/v1/namespaces/{namespace}/resourcequotas/{name}")
+def read_quota(namespace: str, name: str) -> Response:
     with STATE.lock:
-        node = STATE.nodes.get(name)
-        if node is None:
-            return status_response(404, "NotFound", f'nodes "{name}" not found')
-        return JSONResponse(STATE.node_json(node))
+        quota = STATE.quotas.get((namespace, name))
+        if quota is None:
+            return status_response(
+                404, "NotFound", f'resourcequotas "{name}" not found in namespace "{namespace}"'
+            )
+        return JSONResponse(STATE.quota_json(quota))
 
 
-@app.patch("/api/v1/nodes/{name}")
-async def patch_node(name: str, request: Request) -> Response:
+@app.patch("/api/v1/namespaces/{namespace}/resourcequotas/{name}")
+async def patch_quota(namespace: str, name: str, request: Request) -> Response:
+    """Merge-patch the quota.  Only ``spec.hard.pods`` is writable here.
+
+    The effective limit in ``status.hard.pods`` is the control plane's job
+    and never moves in this handler; use the rehearsal console to reconcile.
+    When the one-shot lost response is armed, the new value is saved but the
+    answer is a 500 — the caller cannot tell the write landed.
+    """
     body = await request.json()
     with STATE.lock:
-        node = STATE.nodes.get(name)
-        if node is None:
-            return status_response(404, "NotFound", f'nodes "{name}" not found')
-        if isinstance(body, dict):
-            desired = body.get("spec", {}).get("unschedulable")
-            if desired is not None:
-                node.unschedulable = bool(desired)
-                node.resource_version += 1
-                STATE._event(
-                    "cordon" if node.unschedulable else "uncordon",
-                    f"节点 {name} 已{'封锁' if node.unschedulable else '解除封锁'}",
-                )
-        return JSONResponse(STATE.node_json(node))
+        quota = STATE.quotas.get((namespace, name))
+        if quota is None:
+            return status_response(
+                404, "NotFound", f'resourcequotas "{name}" not found in namespace "{namespace}"'
+            )
+        hard = (body.get("spec") or {}).get("hard") or {}
+        if "pods" in hard:
+            try:
+                value = int(str(hard["pods"]))
+            except (TypeError, ValueError):
+                return status_response(400, "BadRequest", "pods 上限必须是整数")
+            if value < 0:
+                return status_response(422, "Invalid", "pods 上限不能为负")
+            quota.spec_pods = value
+            quota.resource_version += 1
+            STATE._event(
+                "quota-spec",
+                f"配额 {namespace}/{name} 设定上限写为 {value}"
+                f"（生效上限仍为 {quota.status_pods}，待推进生效）",
+            )
+        if STATE.drop_next_quota_write:
+            STATE.drop_next_quota_write = False
+            STATE._event(
+                "quota-lost",
+                f"配额 {namespace}/{name} 的更新已保存，但应答被丢弃（调用方看到 500）",
+            )
+            return status_response(
+                500, "InternalError", "quota update saved but the response was lost (rehearsal)"
+            )
+        return JSONResponse(STATE.quota_json(quota))
 
 
-@app.get("/api/v1/pods")
-def list_pods(fieldSelector: str | None = None, labelSelector: str | None = None) -> dict[str, Any]:
+# -- Kubernetes API surface: Pods ----------------------------------------------
+@app.get("/api/v1/namespaces/{namespace}/pods")
+def list_pods(namespace: str) -> dict[str, Any]:
     with STATE.lock:
-        pods = [
-            STATE.pod_json(pod)
-            for pod in STATE.pods.values()
-            if _field_selector_matches(pod, fieldSelector or "")
-        ]
-    if labelSelector:
-        # The drain UI does not use this, but accept the usual k=v form.
-        required = {}
-        for term in labelSelector.split(","):
-            if "=" in term:
-                key, _, value = term.partition("=")
-                required[key.strip()] = value.strip()
-        pods = [
-            pod
-            for pod in pods
-            if all(pod["metadata"].get("labels", {}).get(k) == v for k, v in required.items())
+        items = [
+            STATE.pod_json(pod) for pod in STATE.pods.values() if pod.namespace == namespace
         ]
     return {
         "apiVersion": "v1",
         "kind": "PodList",
         "metadata": {"resourceVersion": "1"},
-        "items": pods,
+        "items": items,
     }
 
 
-@app.get("/api/v1/namespaces/{namespace}/pods/{name}")
-def read_pod(namespace: str, name: str) -> Response:
-    with STATE.lock:
-        pod = _find_pod(namespace, name)
-        if pod is None:
-            return status_response(
-                404, "NotFound", f'pods "{name}" not found in namespace "{namespace}"'
-            )
-        return JSONResponse(STATE.pod_json(pod))
+@app.post("/api/v1/namespaces/{namespace}/pods")
+async def create_pod(namespace: str, request: Request) -> Response:
+    """Create a pod, admitted against the *effective* limit of the namespace.
 
-
-@app.get("/api/v1/pods/{name}")
-def read_pod_any_namespace(name: str) -> Response:
-    with STATE.lock:
-        matches = [pod for pod in STATE.pods.values() if pod.name == name]
-        if not matches:
-            return status_response(404, "NotFound", f'pods "{name}" not found')
-        return JSONResponse(STATE.pod_json(matches[0]))
-
-
-@app.post("/api/v1/namespaces/{namespace}/pods/{name}/eviction")
-async def evict_pod(namespace: str, name: str, request: Request) -> Response:
+    Lowering a quota below the current usage never deletes pods; it only
+    blocks new ones until usage drops below the effective limit again.
+    """
     body = await request.json()
-    precondition_uid = _eviction_precondition_uid(body)
+    metadata = body.get("metadata") or {}
+    name = str(metadata.get("name") or body.get("name") or "")
+    if not name:
+        return status_response(422, "Invalid", "需要 metadata.name")
     with STATE.lock:
-        pod = _find_pod(namespace, name)
-        if pod is None:
-            return status_response(
-                404, "NotFound", f'pods "{name}" not found in namespace "{namespace}"'
-            )
-        if precondition_uid and precondition_uid != pod.uid:
-            STATE._event(
-                "eviction-rejected",
-                f"{namespace}/{name} 的 UID 前置条件不匹配（请求 {precondition_uid[:8]}，当前 {pod.uid[:8]}）",
-            )
-            return status_response(
-                409,
-                "Conflict",
-                f'Eviction of pod "{name}" rejected: UID precondition failed',
-            )
-        if pod.static:
-            return status_response(
-                500, "InternalError", f'cannot evict static pod "{namespace}/{name}"'
-            )
-        if pod.terminating:
-            STATE._event("eviction-idempotent", f"{namespace}/{name} 已在退出中")
-            return JSONResponse(
-                {"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"name": name}},
-                status_code=201,
-            )
-        matching_pdbs = [
-            pdb
-            for pdb in STATE.pdbs.values()
-            if pdb.namespace == namespace
-            and all(pod.labels.get(k) == v for k, v in pdb.selector.items())
-        ]
-        # Kubernetes counts the candidate pod as healthy when deciding; the
-        # eviction is allowed while disruptionsAllowed is positive and the
-        # status recomputes once the pod starts terminating.
-        for pdb in matching_pdbs:
-            allowed = pdb.budget(list(STATE.pods.values()))["disruptionsAllowed"]
-            if allowed <= 0:
+        if (namespace, name) in STATE.pods:
+            return status_response(409, "AlreadyExists", f'pods "{name}" already exists')
+        used = STATE.used_pods(namespace)
+        for quota in STATE.quotas.values():
+            if quota.namespace != namespace:
+                continue
+            if used + 1 > quota.status_pods:
                 STATE._event(
-                    "eviction-blocked",
-                    f"{namespace}/{name} 受 {pdb.namespace}/{pdb.name} 阻挡",
+                    "pod-denied",
+                    f"Pod {namespace}/{name} 超出 {quota.name} 的生效上限 "
+                    f"{quota.status_pods}（当前已用 {used}），被拒绝",
                 )
                 return status_response(
-                    429,
-                    "TooManyRequests",
-                    "Cannot evict pod as it would violate the pod's disruption budget.",
+                    403,
+                    "Forbidden",
+                    f'pods "{name}" is forbidden: exceeded quota: {quota.name}, '
+                    f"requested: pods=1, used: pods={used}, limited: pods={quota.status_pods}",
                 )
-        pod.terminating = True
-        pod.deletion_timestamp = _now_iso()
-        pod.resource_version += 1
-        STATE._event("eviction", f"{namespace}/{name} 获准驱逐")
-        return JSONResponse(
-            {
-                "apiVersion": "policy/v1",
-                "kind": "Eviction",
-                "metadata": {"name": name, "namespace": namespace},
-            },
-            status_code=201,
+        pod = SimPod(namespace=namespace, name=name)
+        STATE.pods[pod.key] = pod
+        STATE._event(
+            "pod-create",
+            f"Pod {namespace}/{name} 已创建（{namespace} 用量 {used + 1}）",
         )
+        return JSONResponse(STATE.pod_json(pod), status_code=201)
 
 
-@app.get("/apis/policy/v1/poddisruptionbudgets")
-def list_pdbs() -> dict[str, Any]:
+@app.delete("/api/v1/namespaces/{namespace}/pods/{name}")
+def delete_pod(namespace: str, name: str) -> Response:
     with STATE.lock:
-        items = [STATE.pdb_json(pdb) for pdb in STATE.pdbs.values()]
-    return {
-        "apiVersion": "policy/v1",
-        "kind": "PodDisruptionBudgetList",
-        "metadata": {"resourceVersion": "1"},
-        "items": items,
-    }
-
-
-@app.get("/apis/policy/v1/namespaces/{namespace}/poddisruptionbudgets")
-def list_pdbs_in_namespace(namespace: str) -> dict[str, Any]:
-    with STATE.lock:
-        items = [
-            STATE.pdb_json(pdb) for pdb in STATE.pdbs.values() if pdb.namespace == namespace
-        ]
-    return {
-        "apiVersion": "policy/v1",
-        "kind": "PodDisruptionBudgetList",
-        "metadata": {"resourceVersion": "1"},
-        "items": items,
-    }
-
-
-@app.get("/apis/policy/v1/namespaces/{namespace}/poddisruptionbudgets/{name}")
-def read_pdb(namespace: str, name: str) -> Response:
-    with STATE.lock:
-        pdb = STATE.pdbs.get((namespace, name))
-        if pdb is None:
-            return status_response(404, "NotFound", f'poddisruptionbudgets "{name}" not found')
-        return JSONResponse(STATE.pdb_json(pdb))
+        pod = STATE.pods.pop((namespace, name), None)
+        if pod is None:
+            return status_response(
+                404, "NotFound", f'pods "{name}" not found in namespace "{namespace}"'
+            )
+        STATE._event(
+            "pod-delete",
+            f"Pod {namespace}/{name} 已删除（{namespace} 用量 {STATE.used_pods(namespace)}）",
+        )
+        return JSONResponse(STATE.pod_json(pod))
 
 
 @app.get("/healthz")
@@ -534,215 +315,77 @@ def healthz() -> dict[str, str]:
     return {"status": "ok"}
 
 
-# -- rehearsal controls ----------------------------------------------------
+# -- rehearsal controls --------------------------------------------------------
 @app.get("/api/sim/state")
 def sim_state() -> dict[str, Any]:
     with STATE.lock:
-        pods = list(STATE.pods.values())
         return {
-            "nodes": [
+            "quotas": [
                 {
-                    "name": node.name,
-                    "unschedulable": node.unschedulable,
-                    "ready": node.ready,
+                    "namespace": quota.namespace,
+                    "name": quota.name,
+                    "spec_pods": quota.spec_pods,
+                    "status_pods": quota.status_pods,
+                    "used_pods": STATE.used_pods(quota.namespace),
+                    "settled": quota.spec_pods == quota.status_pods,
                 }
-                for node in sorted(STATE.nodes.values(), key=lambda n: n.name)
+                for quota in sorted(STATE.quotas.values(), key=lambda q: q.key)
             ],
             "pods": [
-                {
-                    "namespace": pod.namespace,
-                    "name": pod.name,
-                    "uid": pod.uid,
-                    "node": pod.node,
-                    "labels": pod.labels,
-                    "owner_kind": pod.owner_kind,
-                    "static": pod.static,
-                    "ready": pod.ready,
-                    "phase": pod.phase,
-                    "terminating": pod.terminating,
-                    "healthy": pod.healthy,
-                }
-                for pod in sorted(pods, key=lambda p: (p.namespace, p.name))
+                {"namespace": pod.namespace, "name": pod.name, "uid": pod.uid}
+                for pod in sorted(STATE.pods.values(), key=lambda p: p.key)
             ],
-            "budgets": [
-                {
-                    "namespace": pdb.namespace,
-                    "name": pdb.name,
-                    "selector": pdb.selector,
-                    "minAvailable": pdb.min_available,
-                    "maxUnavailable": pdb.max_unavailable,
-                    "generation": pdb.generation,
-                    **pdb.budget(pods),
-                }
-                for pdb in sorted(STATE.pdbs.values(), key=lambda p: (p.namespace, p.name))
-            ],
+            "drop_next_quota_write": STATE.drop_next_quota_write,
             "events": STATE.events[:40],
         }
 
 
-@app.post("/api/sim/budgets/{namespace}/{name}")
-async def update_budget(namespace: str, name: str, request: Request) -> Response:
+@app.post("/api/sim/quotas/{namespace}/{name}/reconcile")
+def reconcile_quota(namespace: str, name: str) -> Response:
+    """Advance the effective limit to the set limit — the control-plane half."""
+    with STATE.lock:
+        quota = STATE.quotas.get((namespace, name))
+        if quota is None:
+            return status_response(404, "NotFound", f'resourcequotas "{name}" not found')
+        quota.status_pods = quota.spec_pods
+        quota.resource_version += 1
+        STATE._event(
+            "quota-reconcile",
+            f"配额 {namespace}/{name} 生效上限已推进为 {quota.status_pods}",
+        )
+        return JSONResponse(STATE.quota_json(quota))
+
+
+@app.post("/api/sim/quotas/{namespace}/{name}/spec")
+async def set_quota_spec(namespace: str, name: str, request: Request) -> Response:
+    """Set the spec directly, to prepare a rehearsal scene (e.g. unsettled)."""
     body = await request.json()
     with STATE.lock:
-        pdb = STATE.pdbs.get((namespace, name))
-        if pdb is None:
-            return status_response(404, "NotFound", f'poddisruptionbudgets "{name}" not found')
-        if "minAvailable" in body:
-            value = body["minAvailable"]
-            if value is None:
-                pdb.min_available = None
-            else:
-                value = int(value)
-                if value < 0:
-                    return status_response(422, "Invalid", "minAvailable 不能为负")
-                pdb.min_available = value
-                pdb.max_unavailable = None
-        elif "maxUnavailable" in body:
-            value = int(body["maxUnavailable"])
-            if value < 0:
-                return status_response(422, "Invalid", "maxUnavailable 不能为负")
-            pdb.max_unavailable = value
-            pdb.min_available = None
-        else:
-            return status_response(422, "Invalid", "需要 minAvailable 或 maxUnavailable")
-        pdb.generation += 1
-        pdb.resource_version += 1
+        quota = STATE.quotas.get((namespace, name))
+        if quota is None:
+            return status_response(404, "NotFound", f'resourcequotas "{name}" not found')
+        try:
+            value = int(str(body.get("pods")))
+        except (TypeError, ValueError):
+            return status_response(400, "BadRequest", "pods 上限必须是整数")
+        if value < 0:
+            return status_response(422, "Invalid", "pods 上限不能为负")
+        quota.spec_pods = value
+        quota.resource_version += 1
         STATE._event(
-            "budget",
-            f"预算 {namespace}/{name} 调整为 "
-            + (
-                f"minAvailable={pdb.min_available}"
-                if pdb.min_available is not None
-                else f"maxUnavailable={pdb.max_unavailable}"
-            ),
+            "quota-spec",
+            f"（演练准备）配额 {namespace}/{name} 设定上限直接写为 {value}",
         )
-        return JSONResponse(STATE.pdb_json(pdb))
+        return JSONResponse(STATE.quota_json(quota))
 
 
-@app.post("/api/sim/pods/{namespace}/{name}/replace")
-async def replace_pod(namespace: str, name: str, request: Request) -> Response:
-    """Re-create the pod under the same name with a new UID.
-
-    This is how a StatefulSet behaves when its pod is evicted: the name is
-    reused, the object identity is not.
-    """
-    body: dict[str, Any] = {}
-    if request.headers.get("content-length") not in (None, "0"):
-        body = await request.json()
+@app.post("/api/sim/quota-writes/drop-next")
+def drop_next_quota_write() -> dict[str, Any]:
+    """Arm a one-shot lost response: the next quota PATCH saves but answers 500."""
     with STATE.lock:
-        old = _find_pod(namespace, name)
-        if old is None:
-            return status_response(404, "NotFound", f'pods "{name}" not found')
-        node = body.get("node") or old.node
-        if node not in STATE.nodes:
-            return status_response(422, "Invalid", f"节点 {node} 不存在")
-        ready = bool(body.get("ready", True))
-        replacement = SimPod(
-            namespace=namespace,
-            name=name,
-            node=node,
-            labels=dict(old.labels),
-            owner_kind=old.owner_kind,
-            static=old.static,
-            ready=ready,
-        )
-        STATE.pods[replacement.key] = replacement
-        STATE._event(
-            "replace",
-            f"{namespace}/{name} 同名重建：UID {old.uid[:8]} → {replacement.uid[:8]}，节点 {node}",
-        )
-        return JSONResponse(
-            {
-                "previous_uid": old.uid,
-                "pod": {
-                    "namespace": namespace,
-                    "name": name,
-                    "uid": replacement.uid,
-                    "node": node,
-                    "ready": ready,
-                },
-            },
-            status_code=201,
-        )
-
-
-@app.post("/api/sim/pods")
-async def create_pod(request: Request) -> Response:
-    """Add a pod directly, for scenarios such as a finished Job pod.
-
-    This is a rehearsal convenience, not a Kubernetes API endpoint.
-    """
-    body = await request.json()
-    namespace = str(body.get("namespace") or "default")
-    name = str(body.get("name") or "")
-    node = body.get("node") or NODE_NAMES[0]
-    if not name:
-        return status_response(422, "Invalid", "需要 name")
-    with STATE.lock:
-        if node not in STATE.nodes:
-            return status_response(422, "Invalid", f"节点 {node} 不存在")
-        if (namespace, name) in STATE.pods:
-            return status_response(
-                409, "AlreadyExists", f'pods "{name}" already exists'
-            )
-        pod = SimPod(
-            namespace=namespace,
-            name=name,
-            node=node,
-            labels=dict(body.get("labels") or {}),
-            owner_kind=body.get("owner_kind"),
-            static=bool(body.get("static", False)),
-            ready=bool(body.get("ready", True)),
-            phase=str(body.get("phase") or "Running"),
-        )
-        STATE.pods[pod.key] = pod
-        STATE._event("create", f"创建 Pod {namespace}/{name} 于 {node}")
-        return JSONResponse(STATE.pod_json(pod), status_code=201)
-
-
-@app.post("/api/sim/pods/{namespace}/{name}/ready")
-async def set_ready(namespace: str, name: str, request: Request) -> Response:
-    body = await request.json()
-    with STATE.lock:
-        pod = _find_pod(namespace, name)
-        if pod is None:
-            return status_response(404, "NotFound", f'pods "{name}" not found')
-        pod.ready = bool(body.get("ready", True))
-        pod.resource_version += 1
-        STATE._event(
-            "ready",
-            f"{namespace}/{name} 标记为{'就绪' if pod.ready else '未就绪'}",
-        )
-        return JSONResponse(STATE.pod_json(pod))
-
-
-@app.post("/api/sim/pods/{namespace}/{name}/exit")
-async def finish_terminating(namespace: str, name: str) -> Response:
-    """Let a pod that already has a deletion timestamp finish terminating."""
-    with STATE.lock:
-        pod = _find_pod(namespace, name)
-        if pod is None:
-            return status_response(404, "NotFound", f'pods "{name}" not found')
-        if not pod.terminating:
-            return status_response(409, "Conflict", "Pod 尚未进入退出流程，拒绝直接移除")
-        del STATE.pods[pod.key]
-        STATE._event("exit", f"{namespace}/{name} 已退出节点 {pod.node}")
-        return JSONResponse({"exited": True, "namespace": namespace, "name": name})
-
-
-@app.post("/api/sim/pods/exit-terminating")
-def finish_all_terminating() -> dict[str, Any]:
-    with STATE.lock:
-        finished = [
-            f"{pod.namespace}/{pod.name}"
-            for pod in list(STATE.pods.values())
-            if pod.terminating
-        ]
-        for pod in [p for p in STATE.pods.values() if p.terminating]:
-            STATE.pods.pop(pod.key, None)
-        if finished:
-            STATE._event("exit", f"{len(finished)} 个待退出 Pod 已退出")
-        return {"exited": finished}
+        STATE.drop_next_quota_write = True
+        STATE._event("quota-lost-armed", "已布设：下一次配额更新将保存后丢应答")
+        return {"armed": True}
 
 
 @app.post("/api/sim/reset")

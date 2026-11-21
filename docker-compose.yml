@@ -1,11 +1,11 @@
-name: drain-rehearsal
+name: quota-transfer
 
 services:
   simulator:
     build:
       context: .
       dockerfile: simulator/Dockerfile
-    image: drain-rehearsal-simulator
+    image: quota-transfer-simulator
     ports:
       - "8080:8080"
     healthcheck:
@@ -14,19 +14,25 @@ services:
       timeout: 5s
       retries: 12
 
-  drain:
+  console:
     build:
       context: .
       dockerfile: Dockerfile
-    image: drain-rehearsal-app
+    image: quota-transfer-console
     depends_on:
       simulator:
         condition: service_healthy
     environment:
-      DRAIN_KUBE_MODE: host
-      DRAIN_KUBE_HOST: http://simulator:8080
-      DRAIN_KUBE_INSECURE: "1"
-      DRAIN_SIM_URL: http://localhost:8080
-      DRAIN_TITLE: 节点排空值班台（演练）
+      QUOTA_KUBE_MODE: host
+      QUOTA_KUBE_HOST: http://simulator:8080
+      QUOTA_KUBE_INSECURE: "1"
+      QUOTA_SIM_URL: http://localhost:8080
+      QUOTA_STATE_FILE: /data/orders.json
+      QUOTA_TITLE: Pod 配额划转值班台（演练）
+    volumes:
+      - console-state:/data
     ports:
       - "8000:8000"
+
+volumes:
+  console-state:

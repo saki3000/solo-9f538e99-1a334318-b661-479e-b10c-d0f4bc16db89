@@ -1,4 +1,10 @@
-"""Domain model shared by the drain manager, the web UI and the simulator."""
+"""Domain model for pod-quota transfer orders.
+
+The console owns exactly two numbers in the cluster: ``spec.hard.pods`` of
+the two pre-registered ResourceQuotas.  Everything else — the effective
+limits in ``status.hard.pods`` and the usage in ``status.used.pods`` — is
+read from the cluster and never written by the console.
+"""
 
 from __future__ import annotations
 
@@ -6,239 +12,103 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 
-class PodState(str, Enum):
-    PENDING = "pending"
-    TERMINATING = "terminating"
-    GONE = "gone"
-    BLOCKED = "blocked"
-    DEFERRED = "deferred"
+class OrderPhase(str, Enum):
+    """The ordered steps of a transfer.
 
-    @property
-    def label(self) -> str:
-        return {
-            PodState.PENDING: "待驱逐",
-            PodState.TERMINATING: "待退出",
-            PodState.GONE: "已离开",
-            PodState.BLOCKED: "受预算阻挡",
-            PodState.DEFERRED: "留待续排",
-        }[self]
+    Writes happen in ``LOWER_SOURCE`` and ``RAISE_DEST``; the ``AWAIT_*``
+    phases re-read the cluster until the effective limit catches up with
+    the set limit.
+    """
 
-    @property
-    def tone(self) -> str:
-        return {
-            PodState.PENDING: "neutral",
-            PodState.TERMINATING: "warn",
-            PodState.GONE: "ok",
-            PodState.BLOCKED: "danger",
-            PodState.DEFERRED: "info",
-        }[self]
-
-
-class DrainPhase(str, Enum):
-    RUNNING = "running"
-    INTERRUPTED = "interrupted"
+    LOWER_SOURCE = "lower_source"
+    AWAIT_SOURCE = "await_source"
+    RAISE_DEST = "raise_dest"
+    AWAIT_DEST = "await_dest"
     COMPLETE = "complete"
 
     @property
     def label(self) -> str:
         return {
-            DrainPhase.RUNNING: "排空中",
-            DrainPhase.INTERRUPTED: "已中断",
-            DrainPhase.COMPLETE: "已确认可下线",
+            OrderPhase.LOWER_SOURCE: "降低转出端设定上限",
+            OrderPhase.AWAIT_SOURCE: "等待转出端生效上限下降",
+            OrderPhase.RAISE_DEST: "提高转入端设定上限",
+            OrderPhase.AWAIT_DEST: "等待转入端生效上限上升",
+            OrderPhase.COMPLETE: "完成",
         }[self]
 
 
-@dataclass
-class Pod:
-    name: str
+ORDER_STEPS: list[OrderPhase] = [
+    OrderPhase.LOWER_SOURCE,
+    OrderPhase.AWAIT_SOURCE,
+    OrderPhase.RAISE_DEST,
+    OrderPhase.AWAIT_DEST,
+    OrderPhase.COMPLETE,
+]
+
+
+@dataclass(frozen=True)
+class QuotaSide:
+    """One of the two pre-registered ResourceQuotas the console may touch."""
+
+    key: str  # "a" | "b"
+    label: str
     namespace: str
-    uid: str
-    node: str
-    phase: str = ""
-    terminating: bool = False
-    daemonset: bool = False
-    static: bool = False
-    owner_kind: str = ""
-    labels: dict[str, str] = field(default_factory=dict)
-    deletion_timestamp: str | None = None
+    name: str
 
     @property
-    def exempt_reason(self) -> str | None:
-        """Pods a node drain must leave in place.
-
-        DaemonSet pods mirror the node itself, static/mirror pods are owned by
-        the kubelet, and pods that already reached a terminal phase cannot be
-        rescheduled anyway.  None of them may be evicted or keep a drained node
-        from going offline.
-        """
-        if self.daemonset:
-            return "DaemonSet"
-        if self.static:
-            return "静态 Pod"
-        if self.phase in ("Succeeded", "Failed"):
-            return "已结束"
-        return None
-
-    @property
-    def key(self) -> str:
+    def ref(self) -> str:
         return f"{self.namespace}/{self.name}"
 
     @property
-    def is_normal(self) -> bool:
-        return self.exempt_reason is None
+    def display(self) -> str:
+        return f"{self.label}（{self.ref}）"
 
 
 @dataclass
-class PodBudget:
-    name: str
+class Quota:
+    """Live view of one ResourceQuota's pods limit."""
+
     namespace: str
-    allowed: int
-    healthy: int
-    desired: int
-    expected: int
-    stale: bool = False
-
-    @property
-    def summary(self) -> str:
-        text = (
-            f"允许中断 {self.allowed}，健康 {self.healthy}/{self.desired}，"
-            f"共 {self.expected} 个"
-        )
-        return text + ("（状态待同步）" if self.stale else "")
-
-
-@dataclass
-class NodeInfo:
     name: str
-    unschedulable: bool
-    ready: bool
-    pod_count: int = 0
+    spec_pods: int | None  # 设定上限 spec.hard.pods
+    status_pods: int | None  # 生效上限 status.hard.pods
+    used_pods: int = 0  # 已用 status.used.pods
+
+    @property
+    def settled(self) -> bool:
+        """Set limit and effective limit agree."""
+        return self.spec_pods is not None and self.spec_pods == self.status_pods
 
 
 @dataclass
-class PodStatus:
-    """Live status of one Pod object (identified by UID) in a drain round."""
+class Order:
+    """One quota transfer.
 
-    name: str
-    namespace: str
-    uid: str
-    node: str
-    state: PodState = PodState.PENDING
-    message: str = ""
-    exempt_reason: str | None = None
-    budgets: list[PodBudget] = field(default_factory=list)
-    replacement_of: str | None = None
-
-    @property
-    def key(self) -> str:
-        return f"{self.namespace}/{self.name}"
-
-    @property
-    def display_name(self) -> str:
-        return f"{self.namespace}/{self.name}"
-
-    @property
-    def short_uid(self) -> str:
-        return self.uid[:8]
-
-    @property
-    def waiting_exit(self) -> bool:
-        """Eviction granted (or deletion started) but the pod object remains."""
-        return self.state is PodState.TERMINATING
-
-
-@dataclass
-class Round:
-    """One drain operation for one node.
-
-    Only the cordon, the snapshot and the decisions are kept between requests
-    (and, when ``DRAIN_STATE_FILE`` is set, between processes).  Pod existence
-    is always re-read from the cluster, so neither an interruption nor a
-    restart can leave the page reporting stale pods.
+    ``source_target`` / ``dest_target`` are absolute values fixed at
+    submission.  Every write the console makes is "set spec.hard.pods to
+    the target", which is what makes a retry after a lost response safe:
+    the same write twice changes nothing the second time.
     """
 
-    node: str
-    round_id: str
-    pods: dict[str, PodStatus] = field(default_factory=dict)
-    attempted_names: set[str] = field(default_factory=set)
-    phase: DrainPhase = DrainPhase.RUNNING
+    order_id: str
+    request_id: str  # idempotency key from the submit form
+    direction: str  # "a_to_b" | "b_to_a"
+    amount: int
+    source_target: int
+    dest_target: int
+    phase: OrderPhase = OrderPhase.LOWER_SOURCE
+    error: str = ""
+    error_step: str = ""
+    log: list[str] = field(default_factory=list)
     busy: bool = False
-    offline: bool = False
-    offline_reason: str = ""
-    offline_at: str | None = None
-    message: str = ""
-    resumed_from: str | None = None
     created_at: str = ""
     updated_at: str = ""
-
-    # -- views used by the templates --------------------------------------
-    @property
-    def evictable(self) -> list[PodStatus]:
-        return sorted(
-            (p for p in self.pods.values() if not p.exempt_reason),
-            key=lambda p: (p.state is PodState.GONE, p.namespace, p.name),
-        )
+    completed_at: str | None = None
 
     @property
-    def exempt(self) -> list[PodStatus]:
-        return sorted(
-            (p for p in self.pods.values() if p.exempt_reason),
-            key=lambda p: (p.exempt_reason, p.namespace, p.name),
-        )
-
-    def by_state(self, state: PodState) -> list[PodStatus]:
-        return [p for p in self.evictable if p.state is state]
+    def unfinished(self) -> bool:
+        return self.phase is not OrderPhase.COMPLETE
 
     @property
-    def blocked(self) -> list[PodStatus]:
-        return self.by_state(PodState.BLOCKED)
-
-    @property
-    def deferred(self) -> list[PodStatus]:
-        return self.by_state(PodState.DEFERRED)
-
-    @property
-    def waiting_exit(self) -> list[PodStatus]:
-        return self.by_state(PodState.TERMINATING)
-
-    @property
-    def budgets(self) -> list[PodBudget]:
-        seen: dict[tuple[str, str], PodBudget] = {}
-        for status in self.evictable:
-            for budget in status.budgets:
-                seen.setdefault((budget.namespace, budget.name), budget)
-        return sorted(seen.values(), key=lambda b: (b.namespace, b.name))
-
-    @property
-    def can_interrupt(self) -> bool:
-        return self.phase is DrainPhase.RUNNING and not self.busy
-
-    @property
-    def is_offline_ready(self) -> bool:
-        return self.phase is DrainPhase.COMPLETE and self.offline
-
-    @property
-    def can_resume(self) -> bool:
-        # Resume is also the retry path after a budget recovers, so it is
-        # offered whenever the round is not busy.
-        return not self.busy
-
-    @property
-    def can_run(self) -> bool:
-        return self.phase is DrainPhase.RUNNING and not self.busy
-
-    @property
-    def has_work_left(self) -> bool:
-        return bool(self.blocked or self.deferred or self.waiting_exit)
-
-    @property
-    def counts(self) -> dict[str, int]:
-        return {
-            "total": len(self.evictable),
-            "pending": len(self.by_state(PodState.PENDING)),
-            "waiting": len(self.waiting_exit),
-            "gone": len(self.by_state(PodState.GONE)),
-            "blocked": len(self.blocked),
-            "deferred": len(self.deferred),
-            "exempt": len(self.exempt),
-        }
+    def step_index(self) -> int:
+        return ORDER_STEPS.index(self.phase)

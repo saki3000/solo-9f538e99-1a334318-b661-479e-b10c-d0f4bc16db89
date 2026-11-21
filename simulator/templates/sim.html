@@ -28,7 +28,9 @@
     button { font:inherit; font-size:12px; padding:5px 10px; border-radius:7px; border:1px solid var(--line); background:#1b2842; color:var(--text); cursor:pointer; }
     button:hover { border-color:var(--accent); }
     button.primary { background:#20457f; border-color:#2d5fa8; }
-    input { font:inherit; font-size:12px; width:80px; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:7px; padding:4px 8px; }
+    button.danger { background:#5a1d20; border-color:#82272b; }
+    input, select { font:inherit; font-size:12px; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:7px; padding:4px 8px; }
+    input[type="number"] { width:90px; }
     .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
     .hint { font-size:12px; color:var(--muted); }
     #log { font-size:12px; color:var(--muted); max-height:220px; overflow:auto; }
@@ -38,38 +40,49 @@
 <body>
   <header>
     <h1>🧪 本地 Kubernetes API 演练端</h1>
-    <span class="hint">仅供排空演练，不是 Kubernetes 发行版</span>
+    <span class="hint">仅供配额划转演练，不是 Kubernetes 发行版</span>
     <span class="spacer"></span>
-    <a class="hint" id="back" href="/api/sim/state">JSON</a>
+    <a class="hint" href="/api/sim/state">JSON</a>
   </header>
   <main>
     <section class="panel">
       <div class="row">
         <button class="primary" onclick="act('/api/sim/reset', {})">恢复初始状态</button>
-        <button onclick="act('/api/sim/pods/exit-terminating', {})">让所有待退出 Pod 退出</button>
-        <span class="hint">排空操作请在值班台页面进行；这里用于调整演练条件。</span>
+        <span class="hint">划转操作请在值班台页面进行；这里用于推进生效、布设丢应答和调整演练条件。</span>
       </div>
     </section>
 
     <section class="panel">
-      <h2>节点</h2>
-      <table><thead><tr><th>节点</th><th>可调度</th><th>Ready</th></tr></thead><tbody id="nodes"></tbody></table>
-    </section>
-
-    <section class="panel">
-      <h2>Pod</h2>
+      <h2>ResourceQuota（pods 上限）</h2>
       <table>
-        <thead><tr><th>Pod</th><th>节点</th><th>归属</th><th>状态</th><th>同名替换 / 操作</th></tr></thead>
-        <tbody id="pods"></tbody>
+        <thead><tr><th>配额</th><th>设定上限</th><th>生效上限</th><th>已用</th><th>状态</th><th>控制面 / 演练准备</th></tr></thead>
+        <tbody id="quotas"></tbody>
       </table>
-      <p class="hint">“同名替换”会删除当前对象并以同名新 UID 重建，用于演练驱逐与重建之间的竞争。</p>
+      <p class="hint">
+        值班台只写“设定上限”；“推进生效”把该配额的生效上限调整为当前设定上限（模拟控制面），两份配额分别推进。
+      </p>
     </section>
 
     <section class="panel">
-      <h2>PodDisruptionBudget</h2>
+      <h2>丢应答演练</h2>
+      <div class="row">
+        <button class="danger" onclick="act('/api/sim/quota-writes/drop-next', {})">让下一次配额更新保存后丢应答</button>
+        <span class="hint" id="dropState"></span>
+      </div>
+      <p class="hint">布设后，下一次对 ResourceQuota 的 PATCH 会保存新值，但调用方收到 500 —— 用于演练值班台“写入报错或丢应答可按原单续办”。</p>
+    </section>
+
+    <section class="panel">
+      <h2>Pod（按生效上限放行）</h2>
+      <div class="row" style="margin-bottom:10px">
+        <select id="podNs"><option value="batch-a">batch-a</option><option value="batch-b">batch-b</option></select>
+        <input id="podName" placeholder="pod 名称">
+        <button onclick="createPod()">新建 Pod</button>
+        <span class="hint">超出生效上限会被拒绝；降额不会删除已有 Pod。</span>
+      </div>
       <table>
-        <thead><tr><th>预算</th><th>选择器</th><th>规则</th><th>允许中断</th><th>健康/期望</th><th>调整</th></tr></thead>
-        <tbody id="budgets"></tbody>
+        <thead><tr><th>Pod</th><th>UID</th><th></th></tr></thead>
+        <tbody id="pods"></tbody>
       </table>
     </section>
 
@@ -93,63 +106,71 @@ async function act(url, body) {
   await load();
 }
 
+async function createPod() {
+  const ns = document.getElementById('podNs').value;
+  const name = document.getElementById('podName').value.trim();
+  if (!name) { alert('请填写 pod 名称'); return; }
+  const res = await fetch(`/api/v1/namespaces/${ns}/pods`, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({metadata: {name: name}}),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    alert('新建 Pod 被拒绝：' + text);
+  }
+  document.getElementById('podName').value = '';
+  await load();
+}
+
+async function deletePod(ns, name) {
+  const res = await fetch(`/api/v1/namespaces/${ns}/pods/${name}`, {method: 'DELETE'});
+  if (!res.ok) {
+    const text = await res.text();
+    alert('删除失败：' + text);
+  }
+  await load();
+}
+
+async function setSpec(ns, name) {
+  const input = document.getElementById(`spec-${ns}-${name}`);
+  const value = parseInt(input.value, 10);
+  if (Number.isNaN(value)) { alert('请填写整数'); return; }
+  await act(`/api/sim/quotas/${ns}/${name}/spec`, {pods: value});
+}
+
 function badge(text, tone) { return `<span class="badge ${tone}">${text}</span>`; }
 
 async function load() {
   const state = await (await fetch('/api/sim/state')).json();
-  document.getElementById('nodes').innerHTML = state.nodes.map(n => `
+
+  document.getElementById('quotas').innerHTML = state.quotas.map(q => `
     <tr>
-      <td class="mono">${n.name}</td>
-      <td>${n.unschedulable ? badge('已封锁','warn') : badge('可调度','info')}</td>
-      <td>${n.ready ? badge('Ready','ok') : badge('NotReady','danger')}</td>
+      <td class="mono">${q.namespace}/${q.name}</td>
+      <td>${q.spec_pods}</td>
+      <td>${q.status_pods}</td>
+      <td>${q.used_pods}</td>
+      <td>${q.settled ? badge('一致','ok') : badge('待生效','warn')}</td>
+      <td><div class="row">
+        <button onclick="act('/api/sim/quotas/${q.namespace}/${q.name}/reconcile', {})" ${q.settled ? 'disabled' : ''}>推进生效</button>
+        <input id="spec-${q.namespace}-${q.name}" type="number" min="0" value="${q.spec_pods}">
+        <button onclick="setSpec('${q.namespace}', '${q.name}')">直接改设定值</button>
+      </div></td>
     </tr>`).join('');
 
-  document.getElementById('pods').innerHTML = state.pods.map(p => {
-    const owner = p.static ? badge('静态 Pod','info') : (p.owner_kind || badge('独立',''));
-    const st = p.terminating ? badge('退出中','warn') : (p.healthy ? badge('运行中','ok') : badge('未就绪','danger'));
-    const id = p.namespace + '/' + p.name;
-    const readyBtn = p.terminating ? '' :
-      `<button onclick="act('/api/sim/pods/${id}/ready', {ready: ${!p.ready}})">${p.ready ? '置为未就绪' : '置为就绪'}</button>`;
-    const exitBtn = p.terminating ? `<button onclick="act('/api/sim/pods/${id}/exit', {})">令其退出</button>` : '';
-    return `<tr>
-      <td class="mono">${p.namespace}/${p.name}<div class="hint mono">UID ${p.uid.slice(0,8)}</div></td>
-      <td class="mono">${p.node}</td>
-      <td>${owner}</td>
-      <td>${st}</td>
-      <td><div class="row">${readyBtn}${exitBtn}
-        <button onclick="act('/api/sim/pods/${id}/replace', {node: prompt('重建到哪个节点？', '${p.node}') || '${p.node}'})">同名替换</button>
-      </div></td>
-    </tr>`;
-  }).join('');
+  document.getElementById('dropState').textContent = state.drop_next_quota_write
+    ? '已布设：下一次配额更新将保存后丢应答。'
+    : '当前未布设。';
 
-  document.getElementById('budgets').innerHTML = state.budgets.map(b => {
-    const id = b.namespace + '/' + b.name;
-    const rule = b.minAvailable != null ? `minAvailable=${b.minAvailable}` : `maxUnavailable=${b.maxUnavailable}`;
-    return `<tr>
-      <td class="mono">${b.namespace}/${b.name}</td>
-      <td class="mono">${JSON.stringify(b.selector)}</td>
-      <td>${rule}</td>
-      <td>${b.disruptionsAllowed > 0 ? badge(b.disruptionsAllowed,'ok') : badge('0','danger')}</td>
-      <td>${b.currentHealthy}/${b.desiredHealthy}（共 ${b.expectedPods}）</td>
-      <td><div class="row">
-        <input id="budget-${id}" type="number" min="0" value="${b.minAvailable != null ? b.minAvailable : b.maxUnavailable}">
-        <select id="mode-${id}">
-          <option value="minAvailable" ${b.minAvailable != null ? 'selected' : ''}>minAvailable</option>
-          <option value="maxUnavailable" ${b.maxUnavailable != null ? 'selected' : ''}>maxUnavailable</option>
-        </select>
-        <button onclick="updateBudget('${id}')">应用</button>
-      </div></td>
-    </tr>`;
-  }).join('');
+  document.getElementById('pods').innerHTML = state.pods.map(p => `
+    <tr>
+      <td class="mono">${p.namespace}/${p.name}</td>
+      <td class="mono muted">${p.uid.slice(0,8)}</td>
+      <td><button onclick="deletePod('${p.namespace}', '${p.name}')">删除</button></td>
+    </tr>`).join('') || '<tr><td colspan="3" class="muted">暂无 Pod</td></tr>';
 
   document.getElementById('log').innerHTML = state.events.map(e =>
     `<div><span class="mono muted">${e.at}</span> · ${e.message}</div>`).join('') || '<div class="muted">暂无事件</div>';
-}
-
-async function updateBudget(id) {
-  const mode = document.getElementById('mode-' + id).value;
-  const value = parseInt(document.getElementById('budget-' + id).value, 10);
-  await act('/api/sim/budgets/' + id, {[mode]: value});
 }
 
 load();
